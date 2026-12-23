@@ -1,0 +1,1 @@
+Consulta y respeta obligatoriamente la Constitución Técnica, las restricciones de alcance y las convenciones definidas en [`AGENTS.md`](../AGENTS.md). Limita las ediciones a las rutas autorizadas en `task-plan.md`.
