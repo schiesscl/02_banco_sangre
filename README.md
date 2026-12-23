@@ -6,19 +6,19 @@
 
 El sistema ayuda a aprovechar las bolsas que vencen antes, conserva los glóbulos rojos `O-` como último recurso para otros grupos e impide reservar o transfundir unidades vencidas. Cada cambio de estado queda registrado por unidad. Los umbrales de stock permiten priorizar a qué donantes convocar y estimar cuántas unidades pedir para la semana.
 
-- **Stack.** Python 3.15, FastAPI, Pydantic v2, SQLite transaccional mediante `sqlite3` estándar, sin ORM externo, y Pytest.
+- **Stack.** Python 3.12+ (desarrollado y verificado en Python 3.15), FastAPI, Pydantic v2, SQLite transaccional mediante `sqlite3` estándar, sin ORM externo, y Pytest.
 - **Arquitectura.** `domain` concentra las reglas, `n231` valida catálogos, `database` gestiona SQLite y `service` aplica las transacciones. `schemas` valida entradas, `main` expone la API y `cli` reproduce la jornada.
 - **Dedicación aproximada.** ~4 horas.
 - **Datos.** El inventario, los donantes, los pacientes y el establecimiento del ejercicio son ficticios.
 
 ## 2. Ejecución rápida
 
-Desde la raíz del proyecto, con Python 3.15 instalado, ejecuta el bloque de tu entorno. La suite contiene 45 pruebas. La simulación crea una base temporal y genera un resumen JSON.
+Desde la raíz del proyecto, con Python 3.12 o posterior instalado, ejecuta el bloque de tu entorno. La suite contiene 45 pruebas. La simulación crea una base temporal y genera un resumen JSON.
 
 **Windows · PowerShell**
 
 ```powershell
-py -3.15 -m venv .venv
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python -m pytest -v
@@ -29,7 +29,7 @@ uvicorn app.main:app --reload
 **Linux/macOS · Bash**
 
 ```bash
-python3.15 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pytest -v
@@ -180,7 +180,7 @@ La especificación se redactó antes del código y fue la fuente de verdad para 
 ### Ciclo de trabajo
 
 1. **Especificación y análisis de dominio.** Se usó **Google AI Studio con Gemini 4 Carbon** como par de diseño fuera del código para auditar los datos de entrada y precisar invariantes antes de programar. La preservación de `O-`, la persistencia del descarte ante un rechazo (CA6), la frontera `dias == 0` (R7) y la integración de los catálogos DEIS de la Norma Técnica N°231 se concretaron en `task-plan.md` dentro del IDE.
-2. **Ejecución gobernada.** Se usó **Codex con GPT-6.2 Sol** en el IDE para implementar cambios únicamente en las rutas aprobadas. RTK comprimió salidas de terminal y diffs, con comandos nativos de Git o PowerShell como alternativa cuando RTK fallaba o una opción era incompatible. CodeGraph permitió navegar por símbolos y sus llamadas para acotar el código que el agente debía cargar en contexto. Estas herramientas y las instrucciones del agente se usaron durante el desarrollo. Para ejecutar la entrega basta Python 3.15 con las dependencias de `requirements.txt`.
+2. **Ejecución gobernada.** Se usó **Codex con GPT-6.2 Sol** en el IDE para implementar cambios únicamente en las rutas aprobadas. RTK comprimió salidas de terminal y diffs, con comandos nativos de Git o PowerShell como alternativa cuando RTK fallaba o una opción era incompatible. CodeGraph permitió navegar por símbolos y sus llamadas para acotar el código que el agente debía cargar en contexto. Estas herramientas y las instrucciones del agente se usaron durante el desarrollo. Para ejecutar la entrega basta Python 3.12 o posterior con las dependencias de `requirements.txt`.
 3. **Verificación contra la especificación.** `ejemplos_aceptacion.json` sirvió como especificación ejecutable de CA1–CA7 mediante Pytest. La suite cubrió además la matriz ABO/Rh, los estados, la liberación a las 24 horas, la simulación completa y una carrera con dos hilos y `threading.Barrier(2)` sobre SQLite con `WAL` y `BEGIN IMMEDIATE`. Se cotejaron las huellas SHA-256 de las 12 fuentes `READ-ONLY` antes y después, se atendieron avisos estáticos de SonarQube y se revisó el comportamiento contra la especificación mediante Revisión Adversaria. Los comentarios se reservaron para invariantes y decisiones no evidentes.
 
 ### Segundo ciclo SDD
