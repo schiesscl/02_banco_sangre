@@ -28,6 +28,7 @@ def nivel_compatibilidad(donante: str, receptor: str, componente: str) -> int | 
         return None
     if receptor[-1] == "-" and donante[-1] == "+":
         return None
+    # Para receptores de otro grupo, O- queda como último recurso (R4).
     return 2 if donante == "O-" else 1
 
 

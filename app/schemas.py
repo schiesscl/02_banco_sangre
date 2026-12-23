@@ -21,7 +21,9 @@ class Solicitud(Entrada):
     establecimiento_deis: EnteroPositivo | None = None
     paciente_id: Identificador | None = None
     tipo_identificador: EnteroPositivo | None = None
-    fecha_hora: NaiveDatetime | None = None
+    fecha_hora: NaiveDatetime | None = Field(
+        default=None, description="Fecha declarada de la solicitud. La reserva usa el reloj operativo."
+    )
 
 
 class Donacion(Entrada):

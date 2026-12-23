@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import NaiveDatetime
 
 from app.database import ORIGEN
-from app.domain import REFERENCIA, Grupo
+from app.domain import Grupo
 from app.n231 import DatosInvalidos
 from app.schemas import Descarte, Donacion, Solicitud
 from app.service import BancoSangre, Conflicto, UnidadInexistente
@@ -20,13 +20,13 @@ def crear_app(
     ruta_db: Path | None = None,
     *,
     origen: Path = ORIGEN,
-    reloj: Callable[[], datetime] = lambda: REFERENCIA,
+    reloj: Callable[[], datetime] | None = None,
     banco: BancoSangre | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         ruta = ruta_db or Path(os.environ.get("BANCO_SANGRE_DB", "banco_sangre.sqlite3"))
-        api.state.banco = banco if banco is not None else BancoSangre.abrir(ruta, origen)
+        api.state.banco = banco if banco is not None else BancoSangre.abrir(ruta, origen, reloj=reloj)
         yield
 
     api = FastAPI(title="Banco de sangre ficticio", lifespan=lifespan)
@@ -34,11 +34,7 @@ def crear_app(
     def servicio(request: Request) -> BancoSangre:
         return request.app.state.banco
 
-    def evaluar_en(fecha_hora: NaiveDatetime | None = None) -> datetime:
-        return fecha_hora or reloj()
-
-    Servicio = Annotated[BancoSangre, Depends(servicio)]
-    Evaluacion = Annotated[datetime, Depends(evaluar_en)]
+    servicio_inyectado = Annotated[BancoSangre, Depends(servicio)]
 
     @api.exception_handler(Conflicto)
     @api.exception_handler(UnidadInexistente)
@@ -48,37 +44,43 @@ def crear_app(
         return JSONResponse({"detail": str(error)}, status_code=codigos[type(error)])
 
     @api.post("/donaciones", status_code=201, responses={409: {"description": "Unidad duplicada"}})
-    def donar(entrada: Donacion, servicio: Servicio, fecha: Evaluacion) -> dict:
-        return servicio.registrar_donacion(entrada, fecha)
+    def donar(entrada: Donacion, servicio: servicio_inyectado) -> dict:
+        return servicio.registrar_donacion(entrada)
 
     @api.post("/reservas", status_code=201, responses={409: {"description": "Stock insuficiente"}})
-    def reservar(entrada: Solicitud, servicio: Servicio, fecha: Evaluacion) -> JSONResponse:
-        resultado = servicio.reservar(entrada, fecha).resultado
+    def reservar(entrada: Solicitud, servicio: servicio_inyectado) -> JSONResponse:
+        resultado = servicio.reservar(entrada).resultado
         return JSONResponse(resultado, status_code=201 if resultado["aceptada"] else 409)
 
     @api.post("/unidades/{unidad_id}/transfundir")
-    def transfundir(unidad_id: str, servicio: Servicio, fecha: Evaluacion) -> dict:
-        return servicio.transfundir(unidad_id, fecha)
+    def transfundir(
+        unidad_id: str, servicio: servicio_inyectado, fecha_hora: NaiveDatetime | None = None
+    ) -> dict:
+        return servicio.transfundir(unidad_id, fecha_hora)
 
     @api.post("/unidades/{unidad_id}/descartar")
-    def descartar(unidad_id: str, entrada: Descarte, servicio: Servicio, fecha: Evaluacion) -> dict:
-        return servicio.descartar(unidad_id, entrada.motivo, fecha)
+    def descartar(unidad_id: str, entrada: Descarte, servicio: servicio_inyectado) -> dict:
+        return servicio.descartar(unidad_id, entrada.motivo)
+
+    @api.get("/unidades/{unidad_id}/historial")
+    def historial(unidad_id: str, servicio: servicio_inyectado) -> list[dict]:
+        return servicio.historial(unidad_id)
 
     @api.get("/stock")
-    def stock(servicio: Servicio, fecha: Evaluacion) -> dict:
-        return servicio.inventario(fecha)["stock"]
+    def stock(servicio: servicio_inyectado) -> dict:
+        return servicio.inventario()["stock"]
 
     @api.get("/alertas")
-    def alertas(servicio: Servicio, fecha: Evaluacion) -> dict:
-        return servicio.inventario(fecha)["alertas"]
+    def alertas(servicio: servicio_inyectado) -> dict:
+        return servicio.inventario()["alertas"]
 
     @api.get("/donantes/elegibles")
-    def donantes(grupo: Grupo, servicio: Servicio, fecha: Evaluacion) -> list[dict]:
-        return servicio.donantes_elegibles(grupo, fecha)
+    def donantes(grupo: Grupo, servicio: servicio_inyectado) -> list[dict]:
+        return servicio.donantes_elegibles(grupo)
 
     @api.get("/recomendaciones/semanales")
-    def recomendaciones(servicio: Servicio, fecha: Evaluacion) -> dict:
-        return servicio.inventario(fecha)["recomendaciones"]
+    def recomendaciones(servicio: servicio_inyectado) -> dict:
+        return servicio.inventario()["recomendaciones"]
 
     return api
 

@@ -1,13 +1,13 @@
 # TASK-PLAN — Problema 2. Banco de sangre: que no se venza ni falte
 
-**Estado** Fase 2 aprobada, implementada y verificada.
+**Estado** Entrega inicial verificada. Ciclo correctivo implementado y validado con veredicto PASS.
 
 ## 1. Rol Activo y Alcance
 
 - **Rol asignado** Ingeniero de Implementación Quirúrgica, dominio Datos (`docs/roles/data.md`).
 - **Objetivo técnico** Implementar un inventario ficticio en SQLite que gestione la vida útil y los estados de las unidades, reserve de forma atómica y emita alertas y recomendaciones. Entregar una API FastAPI, una simulación reproducible del dataset y una suite Pytest.
 - **Stack aprobado** Python 3.15 en `.venv`. Usar `sqlite3`, `csv`, `json`, `datetime`, `pathlib`, `threading` y `concurrent.futures` para persistencia, archivos y concurrencia, según corresponda. Usar `fastapi`, `pydantic`, `uvicorn`, `pytest` y `httpx` para API y pruebas. Quedan fuera ORM, Pandas y dependencias adicionales.
-- **Fuera de alcance** Compatibilidad cruzada de plaquetas y plasma, cambios de fuentes o catálogos, `README.md` (previsto para el cierre), despliegue e integraciones externas. La revisión es ciega. El código, los comentarios y las pruebas deben omitir nombres de personas, correos, usuarios de Git y rutas absolutas locales.
+- **Fuera de alcance** Compatibilidad cruzada de plaquetas y plasma, cambios de fuentes o catálogos, despliegue e integraciones externas. La revisión es ciega. El código, los comentarios, las pruebas y el README deben omitir nombres de personas, correos, usuarios de Git y rutas absolutas locales.
 
 ## 2. Frontera Estricta de Archivos (Blast Radius)
 
@@ -21,7 +21,7 @@ En Fase 1 se leen `AGENTS.md` y `.task-plan-template.md` y se crea y verifica `t
 | READ | `docs/architecture.md`, `docs/conventions.md`, `docs/data-model.md`, `docs/testing.md`, `docs/roles/data.md`, `docs/tooling-hygiene.md`, `docs/setup-environment.md` |
 | READ | `LEEME.txt`, `CODIGOS_N231.md`, `umbrales.json`, `ejemplos_aceptacion.json`, `unidades.csv`, `solicitudes.jsonl`, `donantes.csv`, `establecimientos.csv` |
 | READ | `codigos_n231/tipo_identificador_v1.0.0.csv`, `codigos_n231/region_v1.0.0.csv`, `codigos_n231/comuna_v1.0.0.csv`, `codigos_n231/servicios_salud_v1.0.0.csv` |
-| CREATE/WRITE | `task-plan.md` |
+| CREATE/WRITE | `task-plan.md`, `README.md` |
 | CREATE/WRITE | `pyproject.toml`, `requirements.txt`, `.gitignore` |
 | CREATE/WRITE | `app/__init__.py`, `app/domain.py`, `app/n231.py`, `app/database.py`, `app/schemas.py`, `app/service.py`, `app/main.py`, `app/cli.py` |
 | CREATE/WRITE | `tests/__init__.py`, `tests/conftest.py`, `tests/test_criterios_aceptacion.py`, `tests/test_estados_y_concurrencia.py`, `tests/test_api_y_dataset.py` |
@@ -61,3 +61,18 @@ Las bases SQLite de la simulación y la suite, junto con sus archivos WAL y SHM,
 
 - La versión instalada de Starlette emite una advertencia de deprecación al usar TestClient con httpx. La suite pasó con el stack aprobado.
 - En el dataset completo, el único rechazo por stock fue un pedido de una unidad. El rechazo de varias unidades se verificó con un fixture aislado. Las huellas SHA-256 de las fuentes autorizadas coincidieron antes y después.
+
+## 6. Ciclo correctivo y trazabilidad
+
+La autorización de este ciclo limita las escrituras a `task-plan.md`, `app/domain.py`, `app/service.py`, `app/schemas.py`, `app/main.py`, `app/cli.py` y los archivos de `tests/` enumerados en la sección 2. La base de comparación es `568aeb6` más las ediciones previamente presentes en el árbol de trabajo. Las fuentes, catálogos y esquema SQLite quedan fuera de las escrituras del ciclo.
+
+1. [x] **Reloj operativo.** Inyectar un reloj en `BancoSangre` y en la fábrica HTTP. Conservar `2026-12-16T00:00:00` como valor predeterminado. Todas las operaciones que barren SQLite capturan la hora desde ese reloj dentro de la transacción. Los GET ya no declaran parámetros de fecha. `fecha_hora` de la solicitud de reserva sigue admitida, pero la fecha operativa gobierna el barrido, la asignación y el cómputo de demanda. La simulación avanza su propio reloj en orden cronológico para cada fila.
+2. [x] **Transfusión y disponibilidad temporal.** Conservar `fecha_hora` opcional como fecha efectiva de transfusión y rechazar con 409 si es anterior a `reservada_en` o posterior al reloj operativo. Para reservas importadas sin hora se conserva la regla de la sección 4. Rechazar con 422 las altas con extracción futura y excluir del stock, alertas, recomendaciones y reservas cualquier unidad precargada cuya extracción sea posterior a la fecha operativa.
+3. [x] **Trazabilidad.** Exponer `GET /unidades/{unidad_id}/historial` con los eventos persistidos en orden de inserción, lista vacía para una unidad conocida sin eventos y 404 para una unidad inexistente. La CLI añade `convocatoria_donantes` como mapa de grupo a lista de donantes elegibles para cada grupo de `stock_bajo`, evaluados al cierre de la simulación.
+4. [x] **Regresión y auditoría.** Probar fechas externas en GET y reservas, las fronteras de transfusión y extracción, el historial HTTP y la convocatoria de la CLI. Ejecutar los dos comandos de la sección 4 y `ai-workflows/adversarial-review.md`. Comparar el alcance y las huellas de las fuentes. Informar el veredicto, el conteo de pruebas y las rutas HTTP vigentes.
+
+La validación adversaria cerró los tres bloqueantes. Pasaron 45 pruebas, con la advertencia de deprecación de Starlette ya registrada. La CLI procesó 40 solicitudes e incluyó convocatoria para los 8 grupos con stock bajo. Las huellas SHA-256 de las 12 fuentes coincidieron con la base de auditoría.
+
+## 7. Documentación de entrega
+
+La ampliación aprobada habilita la creación del README de revisión ciega. Este paso abarca `task-plan.md` y `README.md`. La documentación se contrasta con la API, el dominio, las pruebas y la salida de la simulación. La verificación incluye la suite completa, los ejemplos HTTP y la revisión de anonimato.

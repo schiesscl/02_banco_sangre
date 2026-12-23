@@ -140,6 +140,7 @@ class BaseDatos:
     @contextmanager
     def transaccion(self) -> Iterator[sqlite3.Connection]:
         with closing(self.conectar()) as conexion:
+            # Tomar el bloqueo de escritura antes de leer el stock evita asignar la misma unidad dos veces.
             conexion.execute("BEGIN IMMEDIATE")
             try:
                 yield conexion

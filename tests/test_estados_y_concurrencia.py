@@ -54,8 +54,8 @@ def test_preferencia_por_grupo_y_desempate_por_id(cargar):
 def test_componentes_solo_permiten_grupo_identico(cargar, componente):
     banco = cargar([
         unidad("GR", "A+"),
-        unidad("CA", "O-", componente=componente),
-        unidad("CI", "A+", componente=componente),
+        unidad("CA", "O-", "2026-12-20", componente=componente),
+        unidad("CI", "A+", "2026-12-20", componente=componente),
     ])
     assert banco.reservar(solicitud("REQ-CA", "A+", 2, componente)).resultado["cantidad_disponible"] == 1
     resultado = banco.reservar(solicitud("REQ-CI", "A+", 1, componente)).resultado
@@ -93,11 +93,12 @@ def test_descarte_vencido_explicito_en_el_mismo_barrido(cargar):
         banco.descartar("VENCIDA", "vencida")
 
 
-def test_barrido_al_transfundir_confirma_descarte_e_historial(cargar):
+def test_barrido_al_transfundir_confirma_descarte_e_historial(cargar, reloj):
     banco = cargar([unidad("VENCE", vence="2026-12-16")])
     assert banco.reservar(solicitud("REQ-VENCE")).resultado["aceptada"]
+    reloj.instante += timedelta(days=1)
     with pytest.raises(Conflicto):
-        banco.transfundir("VENCE", REFERENCIA + timedelta(days=1))
+        banco.transfundir("VENCE")
     with closing(banco.base.conectar()) as conexion:
         filas = conexion.execute(
             "SELECT estado_nuevo, motivo, request_id FROM historial_estados ORDER BY historial_id"
@@ -107,13 +108,14 @@ def test_barrido_al_transfundir_confirma_descarte_e_historial(cargar):
     ]
 
 
-def test_liberacion_exacta_a_24h_e_historial_inmutable(cargar):
+def test_liberacion_exacta_a_24h_e_historial_inmutable(cargar, reloj):
     banco = cargar([unidad("VIGENTE"), unidad("IMPORTADA", estado="reservada")])
     banco.reservar(solicitud("REQ-LIBERAR"))
-    antes = REFERENCIA + timedelta(hours=24, microseconds=-1)
     limite = REFERENCIA + timedelta(hours=24)
-    assert banco.inventario(antes)["estados"]["reservada"] == 2
-    assert banco.inventario(limite)["estados"]["reservada"] == 1
+    reloj.instante = limite - timedelta(microseconds=1)
+    assert banco.inventario()["estados"]["reservada"] == 2
+    reloj.instante = limite
+    assert banco.inventario()["estados"]["reservada"] == 1
     with closing(banco.base.conectar()) as conexion:
         historial = conexion.execute(
             """
@@ -173,6 +175,7 @@ def test_error_tecnico_revierte_la_operacion_completa(cargar):
 
 def test_dos_solicitudes_en_hilos_distintos_compiten_por_la_misma_unidad(cargar):
     banco = cargar([unidad("UNICA")])
+    # La barrera evita que el primer hilo complete la reserva antes de que el segundo llegue.
     barrera = Barrier(2, timeout=10)
 
     def reservar(request_id):

@@ -17,16 +17,16 @@ def solicitar(grupo, request_id="REQ-PRUEBA", **campos):
 
 
 @pytest.mark.parametrize("caso_id", ["CA1", "CA2"])
-def test_preferencia_de_reserva(caso_id, ejemplos, cargar):
+def test_preferencia_de_reserva(caso_id, ejemplos, cargar, reloj):
     caso = ejemplos[caso_id]
-    fecha = datetime.fromisoformat(ejemplos["fecha_referencia"])
+    reloj.instante = datetime.fromisoformat(ejemplos["fecha_referencia"])
     banco = cargar(caso["unidades"])
-    resultado = banco.reservar(solicitar(caso["receptor"]), fecha).resultado
+    resultado = banco.reservar(solicitar(caso["receptor"])).resultado
     assert resultado["aceptada"]
     assert resultado["unidades_asignadas"] == [caso["esperado_reserva"]]
     if caso_id == "CA2":
-        segunda = banco.reservar(solicitar(caso["receptor"], "REQ-SEGUNDA"), fecha).resultado
-        tercera = banco.reservar(solicitar(caso["receptor"], "REQ-TERCERA"), fecha).resultado
+        segunda = banco.reservar(solicitar(caso["receptor"], "REQ-SEGUNDA")).resultado
+        tercera = banco.reservar(solicitar(caso["receptor"], "REQ-TERCERA")).resultado
         assert segunda["unidades_asignadas"] == ["U-301"]
         assert tercera["unidades_asignadas"] == [caso["queda_para_el_final"]]
 
@@ -40,9 +40,9 @@ def test_ca3_rh_incompatible(ejemplos, cargar):
     assert resultado["unidades_asignadas"] == []
 
 
-def test_ca4_vida_util_y_alerta(ejemplos, cargar):
+def test_ca4_vida_util_y_alerta(ejemplos, cargar, reloj):
     caso = ejemplos["CA4"]
-    fecha = datetime.fromisoformat(ejemplos["fecha_referencia"])
+    reloj.instante = datetime.fromisoformat(ejemplos["fecha_referencia"])
     banco = cargar([
         {
             "unidad_id": "GR", "grupo": "A+", "componente": "globulos_rojos",
@@ -53,13 +53,13 @@ def test_ca4_vida_util_y_alerta(ejemplos, cargar):
             "fecha_extraccion": caso["plaquetas_extraidas"],
         },
     ])
-    alertas = {fila["unidad_id"]: fila for fila in banco.inventario(fecha)["alertas"]["vencimiento"]}
+    alertas = {fila["unidad_id"]: fila for fila in banco.inventario()["alertas"]["vencimiento"]}
     assert alertas["GR"]["fecha_vencimiento"] == caso["esperado_vence"]
     assert alertas["PL"]["fecha_vencimiento"] == caso["plaquetas_esperado_vence"]
     assert alertas["PL"]["mensaje"] == caso["esperado_alerta_plaquetas_en_fecha_referencia"]
 
 
-def test_ca5_idempotencia_persistente(ejemplos, cargar):
+def test_ca5_idempotencia_persistente(ejemplos, cargar, reloj):
     caso = ejemplos["CA5"]
     banco = cargar([
         {"unidad_id": "CA5-A", "grupo": "O+", "vence": "2026-12-18"},
@@ -69,8 +69,9 @@ def test_ca5_idempotencia_persistente(ejemplos, cargar):
     for indice in range(caso["enviada_veces"]):
         base = BaseDatos(banco.base.ruta)
         base.inicializar()
-        instancia = BancoSangre(base, banco.catalogos, banco.umbrales, banco.ventanas)
         fecha = REFERENCIA + timedelta(hours=indice)
+        reloj.instante = fecha
+        instancia = BancoSangre(base, banco.catalogos, banco.umbrales, banco.ventanas, reloj=reloj)
         respuestas.append(instancia.reservar(solicitar("O+", caso["request_id"], fecha_hora=fecha)))
     assert respuestas[0].resultado == respuestas[1].resultado
     assert not respuestas[0].repetida and respuestas[1].repetida
@@ -95,9 +96,9 @@ def test_ca6_el_rechazo_confirma_el_descarte(ejemplos, cargar):
 def test_ca7_donantes_del_dataset(ejemplos, tmp_path):
     caso = ejemplos["CA7"]
     fecha = datetime.fromisoformat(ejemplos["fecha_referencia"])
-    banco = BancoSangre.abrir(tmp_path / "dataset.sqlite3", ORIGEN)
+    banco = BancoSangre.abrir(tmp_path / "dataset.sqlite3", ORIGEN, reloj=lambda: fecha)
     ids = {fila["donante_id"] for fila in caso["donantes"]}
-    elegibles = banco.donantes_elegibles("O-", fecha)
+    elegibles = banco.donantes_elegibles("O-")
     observados = [fila for fila in elegibles if fila["donante_id"] in ids]
     assert [fila["donante_id"] for fila in observados] == caso["esperado_elegibles"]
     fechas = {fila["donante_id"]: fila["ultima_donacion"] for fila in caso["donantes"]}
@@ -107,14 +108,14 @@ def test_ca7_donantes_del_dataset(ejemplos, tmp_path):
 @pytest.mark.parametrize(("componente", "dias"), [
     ("globulos_rojos", 42), ("plaquetas", 5), ("plasma", 365),
 ])
-def test_vencimiento_limite_para_cada_componente(componente, dias, cargar):
+def test_vencimiento_limite_para_cada_componente(componente, dias, cargar, reloj):
     hoy = REFERENCIA.date()
     extraccion = hoy - timedelta(days=dias)
     assert vencimiento(componente, extraccion) == date(2026, 12, 16)
     banco = cargar([{"unidad_id": "U", "grupo": "O-", "componente": componente,
                     "fecha_extraccion": extraccion.isoformat()}])
     assert banco.inventario()["alertas"]["vencimiento"][0]["mensaje"] == "vence hoy"
-    manana = REFERENCIA + timedelta(days=1)
-    inventario = banco.inventario(manana)
+    reloj.instante += timedelta(days=1)
+    inventario = banco.inventario()
     assert inventario["alertas"]["vencimiento"] == []
     assert inventario["estados"]["descartada"] == 1

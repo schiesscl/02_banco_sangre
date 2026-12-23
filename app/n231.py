@@ -17,6 +17,7 @@ class DatosInvalidos(ValueError):
 def leer_csv(
     ruta: Path, columnas: tuple[str, ...], separador: str = ","
 ) -> Iterator[tuple[int, dict[str, str]]]:
+    # Consumir el BOM permite validar por nombre las columnas del formato N°231.
     with ruta.open(encoding="utf-8-sig", newline="") as archivo:
         lector = csv.DictReader(archivo, delimiter=separador, strict=True)
         try:

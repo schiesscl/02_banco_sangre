@@ -42,7 +42,10 @@ def leer_solicitudes(ruta: Path, catalogos: Catalogos) -> list[tuple[datetime, i
 
 def simular(origen: Path = ORIGEN) -> dict:
     with TemporaryDirectory(prefix="banco-sangre-") as temporal:
-        banco = BancoSangre.abrir(Path(temporal) / "simulacion.sqlite3", origen)
+        instante = REFERENCIA
+        banco = BancoSangre.abrir(
+            Path(temporal) / "simulacion.sqlite3", origen, reloj=lambda: instante
+        )
         solicitudes = leer_solicitudes(origen / "solicitudes.jsonl", banco.catalogos)
         duplicados = 0
         faltantes = 0
@@ -50,6 +53,7 @@ def simular(origen: Path = ORIGEN) -> dict:
         resultados = []
         fecha_final = REFERENCIA.date()
         for fecha, _, solicitud in solicitudes:
+            instante = fecha
             reserva = banco.reservar(solicitud)
             resultado = reserva.resultado
             duplicados += reserva.repetida
@@ -69,6 +73,12 @@ def simular(origen: Path = ORIGEN) -> dict:
                 **({"motivo": resultado["motivo"]} if "motivo" in resultado else {}),
             })
             fecha_final = max(fecha_final, fecha.date())
+        instante = datetime.combine(fecha_final, time.max)
+        inventario = banco.inventario()
+        convocatoria = {
+            alerta["grupo"]: banco.donantes_elegibles(alerta["grupo"])
+            for alerta in inventario["alertas"]["stock_bajo"]
+        }
         return {
             "fecha_evaluacion": fecha_final.isoformat(),
             "solicitudes": len(solicitudes),
@@ -76,7 +86,8 @@ def simular(origen: Path = ORIGEN) -> dict:
             "duplicadas": duplicados,
             "rechazadas_por_falta_stock": faltantes,
             "resultados": resultados,
-            **banco.inventario(datetime.combine(fecha_final, time.max)),
+            **inventario,
+            "convocatoria_donantes": convocatoria,
         }
 
 

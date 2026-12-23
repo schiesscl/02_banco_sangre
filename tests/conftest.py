@@ -1,12 +1,26 @@
 import json
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 
 import pytest
 
 from app.database import ORIGEN, BaseDatos, leer_umbrales
-from app.domain import VIDA_UTIL
+from app.domain import REFERENCIA, VIDA_UTIL
 from app.n231 import Catalogos
 from app.service import BancoSangre
+
+
+@dataclass
+class RelojPrueba:
+    instante: datetime = REFERENCIA
+
+    def __call__(self) -> datetime:
+        return self.instante
+
+
+@pytest.fixture
+def reloj():
+    return RelojPrueba()
 
 
 @pytest.fixture
@@ -15,10 +29,10 @@ def ejemplos():
 
 
 @pytest.fixture
-def banco(tmp_path):
+def banco(tmp_path, reloj):
     base = BaseDatos(tmp_path / "pruebas.sqlite3")
     base.inicializar()
-    return BancoSangre(base, Catalogos(ORIGEN), *leer_umbrales(ORIGEN))
+    return BancoSangre(base, Catalogos(ORIGEN), *leer_umbrales(ORIGEN), reloj=reloj)
 
 
 @pytest.fixture

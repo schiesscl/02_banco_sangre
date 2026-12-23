@@ -1,6 +1,8 @@
 import json
 import sqlite3
 from collections import Counter
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -37,21 +39,30 @@ class Reserva:
 
 class BancoSangre:
     def __init__(
-        self, base: BaseDatos, catalogos: Catalogos, umbrales: dict[str, int], ventanas: dict[str, int]
+        self,
+        base: BaseDatos,
+        catalogos: Catalogos,
+        umbrales: dict[str, int],
+        ventanas: dict[str, int],
+        *,
+        reloj: Callable[[], datetime] | None = None,
     ):
         self.base = base
         self.catalogos = catalogos
         self.umbrales = umbrales
         self.ventanas = ventanas
+        self._reloj = reloj if reloj is not None else lambda: REFERENCIA
 
     @classmethod
-    def abrir(cls, ruta: Path, origen: Path = ORIGEN) -> BancoSangre:
+    def abrir(
+        cls, ruta: Path, origen: Path = ORIGEN, *, reloj: Callable[[], datetime] | None = None
+    ) -> BancoSangre:
         catalogos = Catalogos(origen)
         umbrales, ventanas = leer_umbrales(origen)
         base = BaseDatos(ruta)
         base.inicializar()
         base.cargar(origen)
-        return cls(base, catalogos, umbrales, ventanas)
+        return cls(base, catalogos, umbrales, ventanas, reloj=reloj)
 
     @staticmethod
     def _historial(
@@ -82,11 +93,13 @@ class BancoSangre:
         motivo: str | None = None,
         request_id: str | None = None,
     ) -> None:
-        anterior = unidad["estado"]
+        datos_unidad = dict(unidad)
+        unidad_id = datos_unidad["unidad_id"]
+        anterior = datos_unidad["estado"]
         if nuevo not in TRANSICIONES[anterior]:
             raise Conflicto(f"transición inválida de {anterior} a {nuevo}")
         if nuevo != "reservada":
-            request_id = unidad["request_id"]
+            request_id = datos_unidad["request_id"]
         conexion.execute(
             """
             UPDATE unidades
@@ -98,13 +111,14 @@ class BancoSangre:
                 fecha_hora.isoformat() if nuevo == "reservada" else None,
                 request_id if nuevo == "reservada" else None,
                 motivo if nuevo == "descartada" else None,
-                unidad["unidad_id"],
+                unidad_id,
             ),
         )
-        cls._historial(conexion, unidad["unidad_id"], anterior, nuevo, fecha_hora, motivo, request_id)
+        cls._historial(conexion, unidad_id, anterior, nuevo, fecha_hora, motivo, request_id)
 
     @classmethod
     def _barrer(cls, conexion: sqlite3.Connection, fecha_hora: datetime) -> None:
+        # La unidad sigue vigente en su fecha de vencimiento y puede generar «vence hoy» (R7).
         vencidas = conexion.execute(
             """
             SELECT * FROM unidades
@@ -132,9 +146,9 @@ class BancoSangre:
                 conexion, unidad, "disponible", fecha_hora, motivo="reserva_caducada"
             )
 
-    def reservar(self, solicitud: Solicitud, referencia: datetime = REFERENCIA) -> Reserva:
-        fecha_hora = solicitud.fecha_hora or referencia
+    def reservar(self, solicitud: Solicitud) -> Reserva:
         with self.base.transaccion() as conexion:
+            fecha_hora = self._reloj()
             self._barrer(conexion, fecha_hora)
             previa = conexion.execute(
                 "SELECT resultado FROM solicitudes_procesadas WHERE request_id = ?",
@@ -148,8 +162,11 @@ class BancoSangre:
             )
             candidatas = []
             for unidad in conexion.execute(
-                "SELECT * FROM unidades WHERE estado = 'disponible' AND componente = ?",
-                (solicitud.componente,),
+                """
+                SELECT * FROM unidades
+                WHERE estado = 'disponible' AND componente = ? AND fecha_extraccion <= ?
+                """,
+                (solicitud.componente, fecha_hora.date().isoformat()),
             ):
                 nivel = nivel_compatibilidad(
                     unidad["grupo"], solicitud.receptor_grupo, solicitud.componente
@@ -174,6 +191,7 @@ class BancoSangre:
                 "unidades_asignadas": asignadas,
                 **enriquecimiento,
             }
+            # Un faltante es un resultado de negocio. Confirmar la transacción conserva los descartes (CA6).
             if not aceptada:
                 resultado["motivo"] = (
                     "rechazada: sin unidades compatibles"
@@ -193,12 +211,15 @@ class BancoSangre:
             )
             return Reserva(resultado)
 
-    def registrar_donacion(self, donacion: Donacion, fecha_hora: datetime = REFERENCIA) -> dict:
+    def registrar_donacion(self, donacion: Donacion) -> dict:
         try:
             caducidad = vencimiento(donacion.componente, donacion.fecha_extraccion)
         except OverflowError:
             raise DatosInvalidos("fecha_extraccion fuera de rango para el componente") from None
         with self.base.transaccion() as conexion:
+            fecha_hora = self._reloj()
+            if donacion.fecha_extraccion > fecha_hora.date():
+                raise DatosInvalidos("fecha_extraccion posterior a la fecha operativa")
             if self._buscar_unidad(conexion, donacion.unidad_id) is not None:
                 raise Conflicto("unidad_id ya registrado")
             conexion.execute(
@@ -217,20 +238,26 @@ class BancoSangre:
             "SELECT * FROM unidades WHERE unidad_id = ?", (unidad_id,)
         ).fetchone()
 
-    def transfundir(self, unidad_id: str, fecha_hora: datetime = REFERENCIA) -> dict:
-        return self._resolver_transicion(unidad_id, "transfundida", fecha_hora)
+    def transfundir(self, unidad_id: str, fecha_hora: datetime | None = None) -> dict:
+        return self._resolver_transicion(unidad_id, "transfundida", fecha_efectiva=fecha_hora)
 
-    def descartar(
-        self, unidad_id: str, motivo: str, fecha_hora: datetime = REFERENCIA
-    ) -> dict:
-        return self._resolver_transicion(unidad_id, "descartada", fecha_hora, motivo)
+    def descartar(self, unidad_id: str, motivo: str) -> dict:
+        return self._resolver_transicion(unidad_id, "descartada", motivo=motivo)
 
     def _resolver_transicion(
-        self, unidad_id: str, nuevo: str, fecha_hora: datetime, motivo: str | None = None
+        self,
+        unidad_id: str,
+        nuevo: str,
+        *,
+        motivo: str | None = None,
+        fecha_efectiva: datetime | None = None,
     ) -> dict:
+        conflicto_fecha = None
         with self.base.transaccion() as conexion:
+            fecha_operativa = self._reloj()
+            fecha_efectiva = fecha_efectiva or fecha_operativa
             unidad = self._buscar_unidad(conexion, unidad_id)
-            self._barrer(conexion, fecha_hora)
+            self._barrer(conexion, fecha_operativa)
             actual = self._buscar_unidad(conexion, unidad_id)
             if actual is not None:
                 if motivo == "vencida" and unidad["estado"] in ("disponible", "reservada"):
@@ -238,16 +265,44 @@ class BancoSangre:
                         # El barrido acaba de aplicar el descarte pedido.
                         return dict(actual)
                 if motivo != "vencida" and nuevo in TRANSICIONES[actual["estado"]]:
-                    self._cambiar_estado(conexion, actual, nuevo, fecha_hora, motivo)
-                    return dict(self._buscar_unidad(conexion, unidad_id))
+                    reservada_en = actual["reservada_en"]
+                    if fecha_efectiva > fecha_operativa:
+                        conflicto_fecha = "fecha de transfusión posterior al reloj operativo"
+                    elif (
+                        nuevo == "transfundida"
+                        and reservada_en is not None
+                        and fecha_efectiva < datetime.fromisoformat(reservada_en)
+                    ):
+                        conflicto_fecha = "la transfusión no puede preceder a la reserva"
+                    elif (
+                        nuevo == "transfundida"
+                        and fecha_efectiva.date().isoformat() < actual["fecha_extraccion"]
+                    ):
+                        conflicto_fecha = "la transfusión no puede preceder a la extracción"
+                    if conflicto_fecha is None:
+                        self._cambiar_estado(conexion, actual, nuevo, fecha_efectiva, motivo)
+                        return dict(self._buscar_unidad(conexion, unidad_id))
         if actual is None:
             raise UnidadInexistente("unidad_id desconocido")
-        if motivo == "vencida" and actual["fecha_vencimiento"] >= fecha_hora.date().isoformat():
+        if conflicto_fecha is not None:
+            raise Conflicto(conflicto_fecha)
+        if motivo == "vencida" and actual["fecha_vencimiento"] >= fecha_operativa.date().isoformat():
             raise Conflicto("la unidad sigue vigente")
         raise Conflicto(f"transición inválida de {actual['estado']} a {nuevo}")
 
-    def donantes_elegibles(self, grupo: str, fecha_hora: datetime = REFERENCIA) -> list[dict]:
-        with self.base.transaccion() as conexion:
+    def historial(self, unidad_id: str) -> list[dict]:
+        with closing(self.base.conectar()) as conexion:
+            if self._buscar_unidad(conexion, unidad_id) is None:
+                raise UnidadInexistente("unidad_id desconocido")
+            filas = conexion.execute(
+                "SELECT * FROM historial_estados WHERE unidad_id = ? ORDER BY historial_id",
+                (unidad_id,),
+            )
+            return [dict(fila) for fila in filas]
+
+    def donantes_elegibles(self, grupo: str) -> list[dict]:
+        with closing(self.base.conectar()) as conexion:
+            hoy = self._reloj().date()
             filas = conexion.execute(
                 """
                 SELECT * FROM donantes WHERE grupo = ?
@@ -260,13 +315,16 @@ class BancoSangre:
                 if elegible(
                     date.fromisoformat(fila["fecha_ultima_donacion"]),
                     fila["diferido"],
-                    fecha_hora.date(),
+                    hoy,
                 )
             ]
 
-    def inventario(self, fecha_hora: datetime = REFERENCIA) -> dict:
-        hoy = fecha_hora.date()
+    def inventario(self) -> dict:
         with self.base.transaccion() as conexion:
+            fecha_hora = self._reloj()
+            hoy = fecha_hora.date()
+            hoy_iso = hoy.isoformat()
+            # R5 exige persistir los descartes detectados al consultar stock o alertas.
             self._barrer(conexion, fecha_hora)
             filas = conexion.execute("SELECT * FROM unidades ORDER BY unidad_id")
             estados = dict.fromkeys(ESTADOS, 0)
@@ -276,7 +334,7 @@ class BancoSangre:
             for fila in filas:
                 estado, componente, grupo = fila["estado"], fila["componente"], fila["grupo"]
                 estados[estado] += 1
-                if estado != "disponible":
+                if estado != "disponible" or fila["fecha_extraccion"] > hoy_iso:
                     continue
                 stock[componente][grupo] += 1
                 dias = (date.fromisoformat(fila["fecha_vencimiento"]) - hoy).days
@@ -296,7 +354,7 @@ class BancoSangre:
                 WHERE componente = 'globulos_rojos' AND aceptada = 0
                     AND fecha_hora LIKE ?
                 """,
-                (f"{hoy.isoformat()}T%",),
+                (f"{hoy_iso}T%",),
             ):
                 demanda[fila["receptor_grupo"]] += fila["cantidad"]
 

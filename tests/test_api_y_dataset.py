@@ -13,6 +13,151 @@ from app.main import crear_app
 from app.n231 import Catalogos, DatosInvalidos
 
 
+def test_fechas_del_cliente_no_controlan_el_barrido(cargar, reloj):
+    banco = cargar([
+        {"unidad_id": "VENCE-HOY", "grupo": "O+", "vence": "2026-12-16"},
+        {"unidad_id": "RESERVADA", "grupo": "A-", "vence": "2026-12-20"},
+    ])
+    pedido = {
+        "request_id": "REQ-CONTROL", "componente": "globulos_rojos", "cantidad": 1,
+        "receptor_grupo": "A-", "fecha_hora": "2026-12-14T00:00:00",
+    }
+    futuro = "2026-12-25T00:00:00"
+    with TestClient(crear_app(banco=banco)) as cliente:
+        reserva = cliente.post("/reservas", json=pedido)
+        assert reserva.status_code == 201
+        assert reserva.json()["unidades_asignadas"] == ["RESERVADA"]
+        rechazado = cliente.post("/reservas", params={"fecha_hora": futuro}, json=pedido | {
+            "request_id": "REQ-FUTURA", "receptor_grupo": "B-", "fecha_hora": futuro,
+        })
+        assert rechazado.status_code == 409
+        for ruta in ("/stock", "/alertas", "/recomendaciones/semanales"):
+            consulta = cliente.get(ruta, params={"fecha_hora": futuro})
+            assert consulta.status_code == 200
+            assert consulta.json() == cliente.get(ruta).json()
+        assert cliente.get("/stock").json()["globulos_rojos"]["O+"] == 1
+        assert cliente.get("/alertas").json()["vencimiento"][0]["mensaje"] == "vence hoy"
+        assert cliente.get("/unidades/VENCE-HOY/historial").json() == []
+        eventos = cliente.get("/unidades/RESERVADA/historial").json()
+        assert [(e["estado_nuevo"], e["fecha_hora"]) for e in eventos] == [
+            ("reservada", REFERENCIA.isoformat()),
+        ]
+
+        reloj.instante += timedelta(hours=24)
+        stock = cliente.get("/stock").json()["globulos_rojos"]
+        assert (stock["O+"], stock["A-"]) == (0, 1)
+        for unidad_id, motivo in (("VENCE-HOY", "vencida"), ("RESERVADA", "reserva_caducada")):
+            ultimo = cliente.get(f"/unidades/{unidad_id}/historial").json()[-1]
+            assert (ultimo["motivo"], ultimo["fecha_hora"]) == (motivo, reloj.instante.isoformat())
+
+
+def test_transfusion_respeta_la_hora_de_reserva_y_el_reloj(cargar, reloj):
+    banco = cargar([{"unidad_id": "UNICA", "grupo": "O-", "vence": "2026-12-20"}])
+    reloj.instante += timedelta(hours=10)
+    reservada_en = reloj.instante
+    pedido = {
+        "request_id": "REQ-TRANSFUSION", "componente": "globulos_rojos",
+        "cantidad": 1, "receptor_grupo": "O-",
+    }
+    with TestClient(crear_app(banco=banco)) as cliente:
+        assert cliente.post("/reservas", json=pedido).status_code == 201
+        reloj.instante += timedelta(hours=1)
+        ruta = "/unidades/UNICA/transfundir"
+        anterior = reservada_en - timedelta(microseconds=1)
+        temprana = cliente.post(ruta, params={"fecha_hora": anterior.isoformat()})
+        assert temprana.status_code == 409
+        assert temprana.json()["detail"] == "la transfusión no puede preceder a la reserva"
+        futura = cliente.post(ruta, params={"fecha_hora": "2026-12-25T00:00:00"})
+        assert futura.status_code == 409
+        assert [e["estado_nuevo"] for e in cliente.get("/unidades/UNICA/historial").json()] == [
+            "reservada",
+        ]
+        exacta = cliente.post(ruta, params={"fecha_hora": reservada_en.isoformat()})
+        assert exacta.status_code == 200
+        assert exacta.json()["estado"] == "transfundida"
+        assert cliente.get("/unidades/UNICA/historial").json()[-1]["fecha_hora"] == reservada_en.isoformat()
+
+
+def test_extraccion_futura_excluida_de_alta_stock_y_reservas(cargar, reloj):
+    banco = cargar([
+        {"unidad_id": "GR-FUTURA", "grupo": "O-", "fecha_extraccion": "2026-12-17"},
+        {"unidad_id": "PL-FUTURA", "grupo": "O-", "componente": "plaquetas",
+         "fecha_extraccion": "2026-12-17"},
+        {"unidad_id": "RES-FUTURA", "grupo": "A-", "estado": "reservada",
+         "fecha_extraccion": "2026-12-17"},
+    ])
+    alta = {
+        "unidad_id": "GR-NUEVA", "grupo": "O-", "componente": "globulos_rojos",
+        "fecha_extraccion": "2026-12-17",
+    }
+    pedido = {
+        "request_id": "REQ-ANTICIPADA", "componente": "globulos_rojos",
+        "cantidad": 1, "receptor_grupo": "O-",
+    }
+    with TestClient(crear_app(banco=banco)) as cliente:
+        respuesta = cliente.post("/donaciones", params={"fecha_hora": "2026-12-17"}, json=alta)
+        assert respuesta.status_code == 422
+        assert respuesta.json()["detail"] == "fecha_extraccion posterior a la fecha operativa"
+        assert cliente.post("/unidades/RES-FUTURA/transfundir").status_code == 409
+        stock = cliente.get("/stock").json()
+        assert (stock["globulos_rojos"]["O-"], stock["plaquetas"]["O-"]) == (0, 0)
+        assert cliente.get("/alertas").json()["vencimiento"] == []
+        assert cliente.get("/recomendaciones/semanales").json()["O-"]["stock_disponible"] == 0
+        rechazo = cliente.post("/reservas", json=pedido)
+        assert rechazo.status_code == 409
+        assert rechazo.json()["cantidad_disponible"] == 0
+        assert cliente.get("/unidades/GR-FUTURA/historial").json() == []
+        assert cliente.get("/unidades/GR-NUEVA/historial").status_code == 404
+
+        reloj.instante += timedelta(days=1)
+        stock = cliente.get("/stock").json()
+        assert (stock["globulos_rojos"]["O-"], stock["plaquetas"]["O-"]) == (1, 1)
+        reserva = cliente.post("/reservas", json=pedido | {"request_id": "REQ-EN-FECHA"})
+        assert reserva.json()["unidades_asignadas"] == ["GR-FUTURA"]
+        assert cliente.post("/donaciones", json=alta).status_code == 201
+
+
+def test_historial_http_orden_scope_y_unidad_inexistente(cargar):
+    banco = cargar([{"unidad_id": "SIN-EVENTOS", "grupo": "A+", "vence": "2026-12-20"}])
+    alta = {
+        "unidad_id": "CON-EVENTOS", "grupo": "O-", "componente": "globulos_rojos",
+        "fecha_extraccion": REFERENCIA.date().isoformat(),
+    }
+    pedido = {
+        "request_id": "REQ-HIST", "componente": "globulos_rojos",
+        "cantidad": 1, "receptor_grupo": "O-",
+    }
+    with TestClient(crear_app(banco=banco)) as cliente:
+        assert cliente.get("/unidades/SIN-EVENTOS/historial").json() == []
+        assert cliente.get("/unidades/INEXISTENTE/historial").status_code == 404
+        assert cliente.post("/donaciones", json=alta).status_code == 201
+        assert cliente.post("/reservas", json=pedido).status_code == 201
+        assert cliente.post("/unidades/CON-EVENTOS/transfundir").status_code == 200
+        respuesta = cliente.get("/unidades/CON-EVENTOS/historial")
+        assert respuesta.status_code == 200
+        eventos = respuesta.json()
+        assert [evento["historial_id"] for evento in eventos] == [1, 2, 3]
+        assert all(evento["unidad_id"] == "CON-EVENTOS" for evento in eventos)
+        assert [(e["estado_anterior"], e["estado_nuevo"], e["request_id"]) for e in eventos] == [
+            (None, "disponible", None),
+            ("disponible", "reservada", "REQ-HIST"),
+            ("reservada", "transfundida", "REQ-HIST"),
+        ]
+        assert cliente.get("/unidades/SIN-EVENTOS/historial").json() == []
+
+
+def test_reloj_configurado_en_fabrica_http(tmp_path):
+    fecha = REFERENCIA + timedelta(days=1, hours=8)
+    alta = {
+        "unidad_id": "ALTA-RELOJ", "grupo": "O-", "componente": "plaquetas",
+        "fecha_extraccion": fecha.date().isoformat(),
+    }
+    with TestClient(crear_app(tmp_path / "reloj.sqlite3", reloj=lambda: fecha)) as cliente:
+        assert cliente.post("/donaciones", json=alta).status_code == 201
+        eventos = cliente.get("/unidades/ALTA-RELOJ/historial").json()
+        assert eventos[0]["fecha_hora"] == fecha.isoformat()
+
+
 def test_api_rutas_enriquecimiento_y_reapertura(banco, tmp_path):
     ruta = tmp_path / "persistente.sqlite3"
     solicitud = {
@@ -83,7 +228,7 @@ def test_api_rechaza_datos_invalidos(banco, invalido):
         assert cliente.post("/reservas", json=pedido | invalido).status_code == 422
 
 
-def test_api_faltante_estable_elegible_para_reposicion(cargar):
+def test_api_faltante_estable_elegible_para_reposicion(cargar, reloj):
     banco = cargar([
         {"unidad_id": "GR-0", "grupo": "O-", "vence": "2026-12-16"},
         {"unidad_id": "GR-7", "grupo": "O-", "vence": "2026-12-23"},
@@ -110,7 +255,8 @@ def test_api_faltante_estable_elegible_para_reposicion(cargar):
         }
         assert recomendaciones["AB-"]["stock_disponible"] == 0
         assert recomendaciones["AB-"]["unidades_recomendadas_pedir"] == 2
-        manana = cliente.get("/recomendaciones/semanales", params={"fecha_hora": "2026-12-17T00:00:00"})
+        reloj.instante += timedelta(days=1)
+        manana = cliente.get("/recomendaciones/semanales")
         assert manana.json()["O-"]["demanda_insatisfecha_hoy"] == 0
 
 
@@ -171,3 +317,15 @@ def test_simulacion_dataset_completo_y_reproducible():
     assert len(asignadas) == len(set(asignadas))
     assert any(fila["aceptada"] and fila["cantidad_solicitada"] > 1 for fila in unicas)
     assert all(fila["unidades_asignadas"] == [] for fila in unicas if not fila["aceptada"])
+    convocatoria = resumen["convocatoria_donantes"]
+    assert convocatoria.keys() == {alerta["grupo"] for alerta in resumen["alertas"]["stock_bajo"]}
+    assert any(fila["donante_id"] == "D-10" for fila in convocatoria["O-"])
+    limite_donacion = (REFERENCIA.date() - timedelta(days=90)).isoformat()
+    for grupo, filas in convocatoria.items():
+        assert all(
+            fila["grupo"] == grupo and fila["diferido"] == "no"
+            and fila["fecha_ultima_donacion"] <= limite_donacion
+            for fila in filas
+        )
+        orden = [(fila["fecha_ultima_donacion"], fila["donante_id"]) for fila in filas]
+        assert orden == sorted(orden)
